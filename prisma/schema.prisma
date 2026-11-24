@@ -1,0 +1,418 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Clinic-owned tables carry `clinicId` and are read through src/server/clinic-scope.ts.
+// Required links between clinic-owned tables use a composite key (clinicId, id), so a
+// row cannot point at another clinic's record.
+
+// ---------- Clinics ----------
+
+model Clinic {
+  id                        String   @id @default(cuid())
+  name                      String
+  address                   String?
+  phone                     String?
+  email                     String?
+  /// IANA name, e.g. "America/New_York".
+  timezone                  String
+  /// Weekly opening hours. Shape is validated by `businessHoursSchema`.
+  businessHours             Json
+  slotIntervalMinutes       Int      @default(30)
+  minNoticeMinutes          Int      @default(60)
+  maxAdvanceDays            Int      @default(60)
+  cancellationNoticeMinutes Int      @default(0)
+  /// Clinic-specific instructions passed to the AI agent.
+  instructions              String?
+  emergencyScript           String?
+  emergencyNumber           String?
+  /// Number the AI transfers calls to, and the fallback if that transfer fails.
+  transferNumber            String?
+  fallbackNumber            String?
+  reportRecipients          String[]
+  retellAgentId             String?  @unique
+  retellPhoneNumber         String?  @unique
+  calendarId                String?
+  calendarSyncToken         String?
+  /// The AI receptionist only serves active clinics.
+  active                    Boolean  @default(false)
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  services     Service[]
+  customers    Customer[]
+  leads        Lead[]
+  calls        Call[]
+  appointments Appointment[]
+  tasks        Task[]
+  toolCalls    ToolCall[]
+}
+
+model Service {
+  id              String   @id @default(cuid())
+  clinicId        String
+  name            String
+  durationMinutes Int
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  clinic       Clinic        @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  appointments Appointment[]
+
+  @@unique([clinicId, id])
+  @@unique([clinicId, name])
+}
+
+// ---------- CRM ----------
+
+model Customer {
+  id                String    @id @default(cuid())
+  clinicId          String
+  firstName         String?
+  lastName          String?
+  /// E.164 format, e.g. "+14155550123".
+  phone             String
+  email             String?
+  notes             String?
+  lastInteractionAt DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  clinic       Clinic        @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  leads        Lead[]
+  calls        Call[]
+  appointments Appointment[]
+  tasks        Task[]
+
+  @@unique([clinicId, id])
+  // shortcut: one customer per phone number per clinic, so two family members sharing a
+  // phone become one record. Upgrade when the AI needs to tell callers on one number apart.
+  @@unique([clinicId, phone])
+}
+
+enum LeadSource {
+  INBOUND_CALL
+  MANUAL
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  APPOINTMENT_BOOKED
+  CONVERTED
+  LOST
+}
+
+model Lead {
+  id            String     @id @default(cuid())
+  clinicId      String
+  customerId    String
+  source        LeadSource
+  status        LeadStatus @default(NEW)
+  assignedToId  String?
+  notes         String?
+  lastContactAt DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  clinic     Clinic   @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  customer   Customer @relation(fields: [clinicId, customerId], references: [clinicId, id], onDelete: NoAction)
+  assignedTo User?    @relation(fields: [assignedToId], references: [id], onDelete: SetNull)
+  tasks      Task[]
+
+  @@unique([clinicId, id])
+  @@index([clinicId, status])
+}
+
+// ---------- Calls ----------
+
+enum CallDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum CallStatus {
+  INITIATED
+  RINGING
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  ABANDONED
+  TRANSFERRED
+}
+
+enum CallOutcome {
+  LEAD_CAPTURED
+  APPOINTMENT_BOOKED
+  APPOINTMENT_RESCHEDULED
+  APPOINTMENT_CANCELLED
+  INQUIRY_RESOLVED
+  HUMAN_HANDOFF_REQUIRED
+  FOLLOW_UP_REQUIRED
+}
+
+model Call {
+  id              String        @id @default(cuid())
+  clinicId        String
+  customerId      String?
+  retellCallId    String        @unique
+  direction       CallDirection @default(INBOUND)
+  fromNumber      String
+  toNumber        String?
+  startedAt       DateTime?
+  endedAt         DateTime?
+  durationSeconds Int?
+  status          CallStatus    @default(INITIATED)
+  outcome         CallOutcome?
+  recordingUrl    String?
+  transcript      String?
+  summary         String?
+  /// Customer and appointment details the AI extracted from the call.
+  extracted       Json?
+  transferredTo   String?
+  handoffReason   String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  clinic       Clinic        @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  customer     Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  appointments Appointment[]
+  tasks        Task[]
+
+  @@unique([clinicId, id])
+  @@index([clinicId, createdAt])
+}
+
+// ---------- Appointments ----------
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  /// Moved to a new time and still booked.
+  RESCHEDULED
+  COMPLETED
+  NO_SHOW
+}
+
+model Appointment {
+  id              String            @id @default(cuid())
+  clinicId        String
+  customerId      String
+  serviceId       String
+  staffName       String?
+  startsAt        DateTime          @db.Timestamptz(3)
+  endsAt          DateTime          @db.Timestamptz(3)
+  status          AppointmentStatus @default(CONFIRMED)
+  calendarEventId String?
+  callId          String?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  clinic   Clinic   @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [clinicId, customerId], references: [clinicId, id], onDelete: NoAction)
+  service  Service  @relation(fields: [clinicId, serviceId], references: [clinicId, id], onDelete: NoAction)
+  call     Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
+
+  // Overlapping active appointments for one clinic are rejected by the
+  // "Appointment_no_overlap" exclusion constraint, added in SQL in the first migration.
+  @@unique([clinicId, id])
+  @@index([clinicId, startsAt])
+}
+
+// ---------- Tasks ----------
+
+enum TaskStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum TaskSource {
+  MANUAL
+  MISSED_CALL
+  UNRESOLVED_INQUIRY
+  LEAD_FOLLOW_UP
+  BOOKING_FAILED
+  AI_ESCALATION
+  EMERGENCY
+}
+
+model Task {
+  id           String     @id @default(cuid())
+  clinicId     String
+  title        String
+  description  String?
+  status       TaskStatus @default(PENDING)
+  source       TaskSource @default(MANUAL)
+  urgent       Boolean    @default(false)
+  dueAt        DateTime?
+  assignedToId String?
+  customerId   String?
+  leadId       String?
+  callId       String?
+  completedAt  DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  clinic     Clinic    @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  assignedTo User?     @relation(fields: [assignedToId], references: [id], onDelete: SetNull)
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  lead       Lead?     @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  call       Call?     @relation(fields: [callId], references: [id], onDelete: SetNull)
+
+  @@unique([clinicId, id])
+  @@index([clinicId, status, dueAt])
+}
+
+// ---------- System ----------
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+}
+
+model Job {
+  id          String    @id @default(cuid())
+  type        String
+  /// Record IDs only. Never patient names or phone numbers.
+  payload     Json
+  status      JobStatus @default(PENDING)
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  runAt       DateTime  @default(now())
+  lockedAt    DateTime?
+  lastError   String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([status, runAt])
+}
+
+model WebhookEvent {
+  id          String    @id @default(cuid())
+  provider    String
+  /// The provider's identity for the event. Unique per provider, so a repeat delivery is ignored.
+  eventKey    String
+  payload     Json
+  processedAt DateTime?
+  error       String?
+  createdAt   DateTime  @default(now())
+
+  @@unique([provider, eventKey])
+}
+
+model ToolCall {
+  id        String   @id @default(cuid())
+  /// Hash of call ID, tool name and arguments. A repeated call returns the stored response.
+  key       String   @unique
+  clinicId  String
+  tool      String
+  response  Json?
+  createdAt DateTime @default(now())
+
+  clinic Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  clinicId   String?
+  /// "user", "ai" or "system".
+  actorType  String
+  actorId    String?
+  action     String
+  entityType String?
+  entityId   String?
+  meta       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([clinicId, createdAt])
+  @@index([createdAt])
+}
+
+// ---------- Auth ----------
+// Tables used by Better Auth (email and password, admin plugin). Field names must match
+// the library. All users are on the internal team; clinics have no accounts.
+
+model User {
+  id            String    @id
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  /// "admin" (Platform Admin) or "user" (Operator).
+  role          String?
+  /// A banned user is a deactivated account.
+  banned        Boolean?  @default(false)
+  banReason     String?
+  banExpires    DateTime?
+
+  sessions      Session[]
+  accounts      Account[]
+  leadsAssigned Lead[]
+  tasksAssigned Task[]
+
+  @@map("user")
+}
+
+model Session {
+  id             String   @id
+  expiresAt      DateTime
+  token          String   @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  ipAddress      String?
+  userAgent      String?
+  userId         String
+  impersonatedBy String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
